@@ -7,4 +7,5 @@ scripts:
   postinstall: make -C native
 dependencies:
   metal:
-    path: ../metal.cr
+    github: garnet-engine/metal.cr
+    branch: main
