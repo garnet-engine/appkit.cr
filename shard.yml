@@ -1,0 +1,10 @@
+name: appkit
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Scoped AppKit window host with Metal presentation
+scripts:
+  postinstall: make -C native
+dependencies:
+  metal:
+    path: ../metal.cr
