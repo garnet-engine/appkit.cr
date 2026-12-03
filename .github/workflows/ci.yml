@@ -36,3 +36,7 @@ jobs:
 
       - name: Type-check library
         run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal build --no-codegen src/appkit.cr
+
+      # Opens hidden windows and feeds synthetic tablet events (CGEvent).
+      - name: Run specs
+        run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec

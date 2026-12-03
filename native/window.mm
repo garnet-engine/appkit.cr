@@ -17,10 +17,18 @@
 // encode. An AppKit exception here terminates the process.
 // Values match AppKit::Event::Kind.
 enum { KeyDown = 1, KeyUp, KeyRepeat, MouseDown, MouseUp, MouseMove, Scroll, Text, FocusIn, FocusOut, MouseExit };
+// Values match AppKit::PointerType.
+enum { PointerMouse = 0, PointerPen, PointerTouch, PointerEraser };
 struct gmt_event {
   int32_t kind, code, modifiers, button;
   double x, y, dx, dy;
   uint32_t codepoint;
+  // Pointer events: device type, pressure 0..1, tilt in degrees (W3C
+  // Pointer Events convention: +x right, +y toward the user) and whether a
+  // pen is near the tablet.
+  int32_t pointer_type;
+  float pressure, tilt_x, tilt_y;
+  int32_t in_range;
 };
 struct Window;
 @interface GarnetWindowDelegate : NSObject <NSWindowDelegate>
@@ -36,6 +44,8 @@ struct Window {
   bool close_requested = false;
   bool focused = false;
   bool inside = false;
+  // The pen in proximity is its eraser end.
+  bool eraser = false;
   NSEventModifierFlags flags = 0;
   // Pointer lock: requested by the game, applied while the window is key.
   bool want_lock = false;
@@ -69,6 +79,29 @@ static void push(Window *w, int32_t kind, NSEvent *event, int32_t code = 0) {
     item.y = view.isFlipped ? p.y : view.bounds.size.height - p.y;
   }
   w->events.push_back(item);
+}
+static bool is_mouse(NSEventType type) {
+  switch (type) {
+  case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
+  case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseUp: case NSEventTypeOtherMouseUp:
+  case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged:
+  case NSEventTypeOtherMouseDragged: return true;
+  default: return false;
+  }
+}
+// Fills the pointer fields of the newest event from *event*. Tablet
+// samples arrive as mouse events with the tablet-point subtype, or as pure
+// tablet-point events when only pressure or tilt changed.
+static void pointer_fields(Window *w, NSEvent *event) {
+  gmt_event &item = w->events.back();
+  item.in_range = 1;
+  bool tablet = event.type == NSEventTypeTabletPoint || (is_mouse(event.type) && event.subtype == NSEventSubtypeTabletPoint);
+  item.pressure = event.pressure;
+  if (!tablet) { item.pointer_type = PointerMouse; return; }
+  item.pointer_type = w->eraser ? PointerEraser : PointerPen;
+  NSPoint tilt = event.tilt;
+  item.tilt_x = (float)(tilt.x * 90.0);
+  item.tilt_y = (float)(-tilt.y * 90.0);
 }
 static void translate(Window *w, NSEvent *event) {
   switch (event.type) {
@@ -107,14 +140,15 @@ static void translate(Window *w, NSEvent *event) {
     break;
   }
   case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
-    if (event.window == w->window) { push(w, MouseDown, event); w->events.back().button = (int32_t)event.buttonNumber; }
+    if (event.window == w->window) { push(w, MouseDown, event); w->events.back().button = (int32_t)event.buttonNumber; pointer_fields(w, event); }
     break;
   case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseUp: case NSEventTypeOtherMouseUp:
-    if (event.window == w->window) { push(w, MouseUp, event); w->events.back().button = (int32_t)event.buttonNumber; }
+    if (event.window == w->window) { push(w, MouseUp, event); w->events.back().button = (int32_t)event.buttonNumber; pointer_fields(w, event); }
     break;
   case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged:
     if (event.window == w->window) {
       push(w, MouseMove, event);
+      pointer_fields(w, event);
       gmt_event &item = w->events.back();
       item.dx = event.deltaX;
       item.dy = event.deltaY;
@@ -122,6 +156,26 @@ static void translate(Window *w, NSEvent *event) {
       bool inside = item.x >= 0 && item.y >= 0 && item.x < size.width && item.y < size.height;
       if (!inside && w->inside) push(w, MouseExit, nil);
       w->inside = inside;
+    }
+    break;
+  case NSEventTypeTabletPoint:
+    // Pressure or tilt changed without a move: a zero-delta move.
+    if (event.window == w->window) { push(w, MouseMove, event); pointer_fields(w, event); }
+    break;
+  case NSEventTypeTabletProximity:
+    w->eraser = event.isEnteringProximity && event.pointingDeviceType == NSPointingDeviceTypeEraser;
+    if (!event.isEnteringProximity && w->inside) {
+      // The pen left: report it out of range where the pointer is.
+      gmt_event item = {};
+      item.kind = MouseMove;
+      item.modifiers = modifier_bits(w->flags);
+      NSView *view = w->window.contentView;
+      NSPoint p = [view convertPoint:w->window.mouseLocationOutsideOfEventStream fromView:nil];
+      item.x = p.x;
+      item.y = view.isFlipped ? p.y : view.bounds.size.height - p.y;
+      item.pointer_type = event.pointingDeviceType == NSPointingDeviceTypeEraser ? PointerEraser : PointerPen;
+      item.in_range = 0;
+      w->events.push_back(item);
     }
     break;
   case NSEventTypeScrollWheel:
@@ -289,6 +343,31 @@ void gmt_window_wait(Window *w,double seconds) {
  @autoreleasepool {
   [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]
     inMode:NSDefaultRunLoopMode dequeue:NO];
+ }
+}
+// Translates *event* (an NSEvent) as if AppKit had delivered it to *w*, for
+// synthetic events such as tablet samples built from a CGEvent, which carry
+// no window.
+void gmt_window_feed(Window *w,void *event) {
+ @autoreleasepool {
+  NSEvent *e = (__bridge NSEvent *)event;
+  if (e.type == NSEventTypeTabletProximity || e.window == w->window) { translate(w, e); return; }
+  // Rebuild window-less mouse events on this window so translate accepts
+  // them; tablet subtype, pressure and tilt are read from the original.
+  if (!is_mouse(e.type) && e.type != NSEventTypeTabletPoint) return;
+  NSEventType type = e.type == NSEventTypeTabletPoint ? NSEventTypeMouseMoved : e.type;
+  NSEvent *placed = [NSEvent mouseEventWithType:type location:e.locationInWindow modifierFlags:e.modifierFlags
+    timestamp:e.timestamp windowNumber:w->window.windowNumber context:nil eventNumber:0 clickCount:1 pressure:e.pressure];
+  if (!placed) return;
+  size_t first = w->events.size();
+  translate(w, placed);
+  if (w->events.size() <= first) return;
+  // Re-read the pointer from the original event into the translated one;
+  // translate may have appended a MouseExit after it.
+  std::deque<gmt_event> tail(w->events.begin() + first + 1, w->events.end());
+  w->events.resize(first + 1);
+  pointer_fields(w, e);
+  w->events.insert(w->events.end(), tail.begin(), tail.end());
  }
 }
 int gmt_window_next_event(Window *w,gmt_event *out) {

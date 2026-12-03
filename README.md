@@ -13,6 +13,16 @@ position in points (top-left origin), scroll deltas in lines, typed
 characters, focus changes and pointer exit. Key events are consumed so
 AppKit doesn't beep.
 
+Mouse events also carry the pointing device: `pointer_type` (`Mouse`, `Pen`
+or `Eraser`), `pressure` (0 to 1), pen `tilt_x`/`tilt_y` in degrees (-90 to
+90, positive right and toward the user, as in W3C Pointer Events; NSEvent's
+-1..1 tilt scaled by 90 with Y flipped) and `in_range`. A tablet pen whose
+pressure or tilt changes without moving reports a zero-delta `MouseMove`,
+and leaving the tablet's proximity reports a `MouseMove` with `in_range`
+false. `feed(ns_event)` translates a synthetic `NSEvent` (for example a
+tablet sample built from a `CGEvent`, which arrives without a window) as if
+the window had received it; the specs use it in place of tablet hardware.
+
 The title-bar close button sets `close_requested?` (and `poll_events`
 returns `false`) without closing the window, so the owner controls teardown.
 `logical_size` reports the content size in points, `scale` the backing scale,
