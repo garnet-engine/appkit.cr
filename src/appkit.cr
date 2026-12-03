@@ -4,6 +4,7 @@ require "metal"
 @[Link("c++")]
 @[Link(framework: "AppKit")]
 @[Link(framework: "QuartzCore")]
+@[Link(framework: "Metal")]
 @[Link(framework: "CoreGraphics")]
 lib LibAppKit
   fun main? = pthread_main_np : Int32
@@ -28,6 +29,7 @@ lib LibAppKit
   fun clipboard_text = gmt_clipboard_text : UInt8*
   fun clipboard_set_text = gmt_clipboard_set_text(text : UInt8*)
   fun free = gmt_free(pointer : Void*)
+  fun feed = gmt_window_feed(window : Void*, event : Void*)
 
   struct Event
     kind : Int32
@@ -39,6 +41,11 @@ lib LibAppKit
     dx : Float64
     dy : Float64
     codepoint : UInt32
+    pointer_type : Int32
+    pressure : Float32
+    tilt_x : Float32
+    tilt_y : Float32
+    in_range : Int32
   end
 end
 
@@ -53,12 +60,30 @@ module AppKit
     CapsLock
   end
 
+  # The device behind a pointer event. Values match the native bridge.
+  enum PointerType
+    Mouse
+    # A tablet pen tip.
+    Pen
+    Touch
+    # A tablet pen's eraser end.
+    Eraser
+  end
+
   # One native input event, in content-view points with a top-left origin.
   # `MouseMove` events also carry the raw movement in `dx`/`dy` (points,
   # positive down), which keeps reporting motion while the pointer is locked.
+  #
+  # Mouse events carry the pointing device: `pointer_type`, `pressure` (0 to
+  # 1; a mouse reports 1 while a button is down), pen `tilt_x`/`tilt_y` in
+  # degrees (-90 to 90, positive right and toward the user, as in W3C
+  # Pointer Events) and `in_range`. A tablet pen whose pressure or tilt
+  # changes without moving reports a zero-delta `MouseMove`, and one that
+  # leaves the tablet reports a `MouseMove` with `in_range` false.
   record Event, kind : Kind, key_code : Int32 = 0, modifiers : Modifiers = Modifiers::None,
     button : Int32 = 0, x : Float64 = 0.0, y : Float64 = 0.0, dx : Float64 = 0.0, dy : Float64 = 0.0,
-    character : Char? = nil do
+    character : Char? = nil, pointer_type : PointerType = PointerType::Mouse, pressure : Float32 = 0_f32,
+    tilt_x : Float32 = 0_f32, tilt_y : Float32 = 0_f32, in_range : Bool = true do
     # What happened. Values match the native bridge.
     enum Kind
       KeyDown   = 1
@@ -93,6 +118,7 @@ module AppKit
     LibAppKit.clipboard_set_text(text)
     text
   end
+
   # Optional macOS host. AppKit operations stay on the process main thread.
   # This is a presentation adapter, not a requirement of the renderer contract.
   class MetalWindow
@@ -136,8 +162,19 @@ module AppKit
       while LibAppKit.next_event(@handle, out raw) == 1
         kind = Event::Kind.from_value?(raw.kind) || next
         character = raw.codepoint.zero? ? nil : raw.codepoint.unsafe_chr
-        yield Event.new(kind, raw.code, Modifiers.new(raw.modifiers), raw.button, raw.x, raw.y, raw.dx, raw.dy, character)
+        pointer = PointerType.from_value?(raw.pointer_type) || PointerType::Mouse
+        yield Event.new(kind, raw.code, Modifiers.new(raw.modifiers), raw.button, raw.x, raw.y, raw.dx, raw.dy, character,
+          pointer, raw.pressure, raw.tilt_x, raw.tilt_y, raw.in_range != 0)
       end
+    end
+
+    # Translates *event* (an `NSEvent` pointer) as if AppKit had delivered it
+    # to this window, queueing the result for `#each_event`. Use it for
+    # synthetic events, such as tablet samples built from a `CGEvent`, which
+    # the window server delivers without a window.
+    def feed(event : Void*) : Nil
+      check
+      LibAppKit.feed(@handle, event)
     end
 
     # Blocks for up to *timeout* until a native event arrives.
