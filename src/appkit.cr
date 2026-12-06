@@ -10,7 +10,18 @@ lib LibAppKit
   fun main? = pthread_main_np : Int32
   fun error = gmt_window_error : UInt8*
   fun open = gmt_window_open(width : Int32, height : Int32, title : UInt8*) : Void*
+  fun open_ex = gmt_window_open_ex(width : Int32, height : Int32, title : UInt8*, visible : Int32, resizable : Int32) : Void*
   fun close = gmt_window_close(window : Void*)
+  fun set_title = gmt_window_set_title(window : Void*, title : UInt8*)
+  fun set_close_requested = gmt_window_set_close_requested(window : Void*, value : Int32)
+  fun post_empty_event = gmt_window_post_empty_event
+  fun set_cursor = gmt_window_set_cursor(window : Void*, shape : Int32)
+  fun modifiers = gmt_window_modifiers(window : Void*) : Int32
+  fun metal_layer = gmt_window_metal_layer(window : Void*) : Void*
+  fun ns_window = gmt_window_ns_window(window : Void*) : Void*
+  fun ns_view = gmt_window_ns_view(window : Void*) : Void*
+  fun sync_layer = gmt_window_sync_layer(window : Void*, width : Int32, height : Int32, scale : Float64)
+  fun next_drop = gmt_window_next_drop(window : Void*, x : Float64*, y : Float64*) : UInt8*
   fun poll = gmt_window_poll(window : Void*) : Int32
   fun size = gmt_window_size(window : Void*, width : Int32*, height : Int32*)
   fun present = gmt_window_present(window : Void*, texture : Void*) : Int32
@@ -128,9 +139,9 @@ module AppKit
     #
     # Closing through the title bar sets `#close_requested?`; the window stays
     # open until the block exits.
-    def self.open(width : Int32, height : Int32, title : String, &)
+    def self.open(width : Int32, height : Int32, title : String, *, visible : Bool = true, resizable : Bool = true, &)
       raise "Metal window requires process main thread" unless LibAppKit.main? == 1
-      handle = LibAppKit.open(width, height, title)
+      handle = LibAppKit.open_ex(width, height, title, visible ? 1 : 0, resizable ? 1 : 0)
       raise String.new(LibAppKit.error) if handle.null?
       window = new(handle)
       begin
@@ -138,6 +149,11 @@ module AppKit
       ensure
         window.close
       end
+    end
+
+    # Thread-safe signal waking a main thread blocked in `#wait_events`.
+    def self.post_empty_event : Nil
+      LibAppKit.post_empty_event
     end
 
     private def initialize(@handle : Void*)
@@ -155,6 +171,83 @@ module AppKit
 
     # Reports whether the user asked to close the window.
     getter? close_requested = false
+
+    # Overrides the close-requested flag (e.g. `false` to cancel a quit).
+    def close_requested=(value : Bool) : Bool
+      check
+      @close_requested = value
+      LibAppKit.set_close_requested(@handle, value ? 1 : 0)
+      value
+    end
+
+    # Updates the window title bar text.
+    def title=(title : String) : String
+      check
+      LibAppKit.set_title(@handle, title)
+      title
+    end
+
+    # Applies a cursor shape index (`0=Arrow, 1=Hand, 2=Text, 3=Crosshair,
+    # 4=ResizeH, 5=ResizeV, 6=Move, 7=Forbidden, 8=Hidden`).
+    def cursor_shape=(shape : Int32) : Int32
+      check
+      LibAppKit.set_cursor(@handle, shape)
+      shape
+    end
+
+    # Current OS modifier flags (useful when resyncing on focus regain).
+    def current_modifiers : Modifiers
+      check
+      Modifiers.new(LibAppKit.modifiers(@handle))
+    end
+
+    # Native `CAMetalLayer*` attached to the content view.
+    def metal_layer : Void*
+      return Pointer(Void).null if @closed
+      LibAppKit.metal_layer(@handle)
+    end
+
+    # Native `NSWindow*` pointer.
+    def ns_window : Void*
+      return Pointer(Void).null if @closed
+      LibAppKit.ns_window(@handle)
+    end
+
+    # Native `NSView*` content view pointer.
+    def ns_view : Void*
+      return Pointer(Void).null if @closed
+      LibAppKit.ns_view(@handle)
+    end
+
+    # Synchronizes the `CAMetalLayer` backing size and scale factor.
+    def sync_layer(width : Int32, height : Int32, scale : Float64) : Nil
+      check
+      LibAppKit.sync_layer(@handle, width, height, scale)
+    end
+
+    # Yields each queued file-drop batch (`{paths, x, y}`) collected since the
+    # last poll.
+    def each_drop(& : Array(String), Float64, Float64 ->) : Nil
+      check
+      x = 0.0
+      y = 0.0
+      loop do
+        raw = LibAppKit.next_drop(@handle, pointerof(x), pointerof(y))
+        break if raw.null?
+        joined = begin
+          String.new(raw)
+        ensure
+          LibAppKit.free(raw.as(Void*))
+        end
+        paths = joined.split('\n', remove_empty: true)
+        yield paths, x, y unless paths.empty?
+      end
+    end
+
+    # Reports whether `#close` has run.
+    def closed? : Bool
+      @closed
+    end
 
     # Yields the input events collected by the last `#poll_events`, oldest first.
     def each_event(& : Event ->) : Nil

@@ -6,6 +6,7 @@
 #include <new>
 #include <memory>
 #include <deque>
+#include <string>
 #include <cstdint>
 
 // Optional AppKit presentation adapter. Offscreen rendering does not link it.
@@ -30,8 +31,15 @@ struct gmt_event {
   float pressure, tilt_x, tilt_y;
   int32_t in_range;
 };
+struct DropBatch {
+  std::string paths;
+  double x, y;
+};
 struct Window;
 @interface GarnetWindowDelegate : NSObject <NSWindowDelegate>
+@property(nonatomic) Window *owner;
+@end
+@interface GarnetContentView : NSView <NSDraggingDestination>
 @property(nonatomic) Window *owner;
 @end
 struct Window {
@@ -41,6 +49,7 @@ struct Window {
   id<MTLRenderPipelineState> pipeline;
   GarnetWindowDelegate *delegate;
   std::deque<gmt_event> events;
+  std::deque<DropBatch> drops;
   bool close_requested = false;
   bool focused = false;
   bool inside = false;
@@ -50,13 +59,39 @@ struct Window {
   // Pointer lock: requested by the game, applied while the window is key.
   bool want_lock = false;
   bool locked = false;
+  bool cursor_hidden = false;
   // Windowed placement to restore after borderless mode.
   int mode = 0;
   NSRect windowed_frame = NSZeroRect;
   NSWindowStyleMask windowed_style = 0;
 };
 @implementation GarnetWindowDelegate
-- (BOOL)windowShouldClose:(NSWindow *)sender { if (self.owner) self.owner->close_requested = true; return NO; }
+- (BOOL)windowShouldClose:(NSWindow *)sender { (void)sender; if (self.owner) self.owner->close_requested = true; return NO; }
+@end
+@implementation GarnetContentView
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+  NSPasteboard *pb = [sender draggingPasteboard];
+  return [pb canReadObjectForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]
+    ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+  if (!self.owner) return NO;
+  NSPasteboard *pb = [sender draggingPasteboard];
+  NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+  if (!urls || urls.count == 0) return NO;
+  NSPoint p = [self convertPoint:[sender draggingLocation] fromView:nil];
+  DropBatch batch = {};
+  batch.x = p.x;
+  batch.y = self.isFlipped ? p.y : self.bounds.size.height - p.y;
+  for (NSURL *url in urls) {
+    NSString *path = url.path;
+    if (!path || path.length == 0) continue;
+    if (!batch.paths.empty()) batch.paths.push_back('\n');
+    batch.paths.append(path.UTF8String);
+  }
+  if (!batch.paths.empty()) self.owner->drops.push_back(std::move(batch));
+  return YES;
+}
 @end
 static int32_t modifier_bits(NSEventModifierFlags flags) {
   int32_t bits = 0;
@@ -215,7 +250,7 @@ fragment float4 present_fragment(Out in [[stage_in]], texture2d<float> tex [[tex
 static void sync_lock(Window *w);
 extern "C" {
 const char *gmt_window_error() { return window_error; }
-Window *gmt_window_open(int width,int height,const char *title) {
+Window *gmt_window_open_ex(int width,int height,const char *title,int visible,int resizable) {
  @autoreleasepool {
   if (!pthread_main_np() || width<=0 || height<=0) { fail_window(@"Window creation requires main thread and positive dimensions"); return nullptr; }
   std::unique_ptr<Window> w(new(std::nothrow) Window());
@@ -223,36 +258,110 @@ Window *gmt_window_open(int width,int height,const char *title) {
   [NSApplication sharedApplication];
   [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
   [NSApp finishLaunching];
+  NSWindowStyleMask style = NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable;
+  if (resizable) style |= NSWindowStyleMaskResizable;
   w->window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,height)
-    styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable
-    backing:NSBackingStoreBuffered defer:NO];
+    styleMask:style backing:NSBackingStoreBuffered defer:NO];
   w->window.releasedWhenClosed=NO;
   w->window.acceptsMouseMovedEvents=YES;
   w->delegate=[GarnetWindowDelegate new];
   w->delegate.owner=w.get();
   w->window.delegate=w->delegate;
   w->window.title=[NSString stringWithUTF8String:title];
+  GarnetContentView *contentView=[[GarnetContentView alloc] initWithFrame:NSMakeRect(0,0,width,height)];
+  contentView.owner=w.get();
+  [contentView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+  w->window.contentView=contentView;
   w->layer=[CAMetalLayer layer];
   w->layer.pixelFormat=MTLPixelFormatBGRA8Unorm_sRGB;
   w->layer.framebufferOnly=YES;
   w->layer.opaque=YES;
+  w->layer.displaySyncEnabled=YES;
   CGColorSpaceRef colorSpace=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
   w->layer.colorspace=colorSpace;
   CGColorSpaceRelease(colorSpace);
   w->window.contentView.wantsLayer=YES;
   w->window.contentView.layer=w->layer;
+  NSSize backing=[w->window.contentView convertRectToBacking:w->window.contentView.bounds].size;
+  w->layer.contentsScale=w->window.backingScaleFactor;
+  w->layer.drawableSize=backing;
   [w->window center];
-  [w->window makeKeyAndOrderFront:nil];
-  [NSApp activateIgnoringOtherApps:YES];
+  if (visible) {
+    [w->window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+  }
   return w.release();
  }
+}
+Window *gmt_window_open(int width,int height,const char *title) {
+  return gmt_window_open_ex(width, height, title, 1, 1);
 }
 void gmt_window_close(Window *w) {
  @autoreleasepool {
   w->want_lock=false; sync_lock(w);
+  if (w->cursor_hidden) { [NSCursor unhide]; w->cursor_hidden=false; }
   if (w->mode==2) NSApp.presentationOptions=NSApplicationPresentationDefault;
+  if ([w->window.contentView isKindOfClass:[GarnetContentView class]]) {
+    ((GarnetContentView *)w->window.contentView).owner=nullptr;
+  }
   w->delegate.owner=nullptr; w->window.delegate=nil; [w->window close]; delete w;
  }
+}
+void gmt_window_set_title(Window *w,const char *title) {
+ @autoreleasepool { w->window.title=[NSString stringWithUTF8String:title]; }
+}
+void gmt_window_set_close_requested(Window *w,int value) {
+  w->close_requested = value != 0;
+}
+void gmt_window_post_empty_event() {
+ @autoreleasepool {
+  NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+    location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+  if (ev) [NSApp postEvent:ev atStart:NO];
+ }
+}
+// 0=Arrow, 1=Hand, 2=Text, 3=Crosshair, 4=ResizeH, 5=ResizeV, 6=Move, 7=Forbidden, 8=Hidden
+void gmt_window_set_cursor(Window *w,int shape) {
+ @autoreleasepool {
+  if (shape == 8) {
+    if (!w->cursor_hidden) { [NSCursor hide]; w->cursor_hidden = true; }
+    return;
+  }
+  if (w->cursor_hidden) { [NSCursor unhide]; w->cursor_hidden = false; }
+  NSCursor *c = nil;
+  switch (shape) {
+  case 1: c = [NSCursor pointingHandCursor]; break;
+  case 2: c = [NSCursor IBeamCursor]; break;
+  case 3: c = [NSCursor crosshairCursor]; break;
+  case 4: c = [NSCursor resizeLeftRightCursor]; break;
+  case 5: c = [NSCursor resizeUpDownCursor]; break;
+  case 6: c = [NSCursor openHandCursor]; break;
+  case 7: c = [NSCursor operationNotAllowedCursor]; break;
+  default: c = [NSCursor arrowCursor]; break;
+  }
+  [c set];
+ }
+}
+int32_t gmt_window_modifiers(Window *w) {
+  (void)w;
+  return modifier_bits([NSEvent modifierFlags]);
+}
+void *gmt_window_metal_layer(Window *w) { return (__bridge void *)w->layer; }
+void *gmt_window_ns_window(Window *w) { return (__bridge void *)w->window; }
+void *gmt_window_ns_view(Window *w) { return (__bridge void *)w->window.contentView; }
+void gmt_window_sync_layer(Window *w,int width,int height,double scale) {
+ @autoreleasepool {
+  if (scale > 0.0) w->layer.contentsScale = scale;
+  if (width > 0 && height > 0) w->layer.drawableSize = CGSizeMake(width, height);
+ }
+}
+char *gmt_window_next_drop(Window *w,double *x,double *y) {
+  if (w->drops.empty()) return nullptr;
+  DropBatch b = std::move(w->drops.front());
+  w->drops.pop_front();
+  if (x) *x = b.x;
+  if (y) *y = b.y;
+  return strdup(b.paths.c_str());
 }
 // Content size in points.
 void gmt_window_set_size(Window *w,int width,int height) {
