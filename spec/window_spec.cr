@@ -18,6 +18,14 @@ describe AppKit::MetalWindow do
       fb_w, fb_h = window.framebuffer_size
       window.sync_layer(fb_w, fb_h, window.scale)
 
+      window.configure_unified_titlebar(44.0)
+      window.dark_appearance = true
+      window.dark_appearance = false
+      window.on_live_resize { window.sync_layer(fb_w, fb_h, window.scale) }
+      window.clear_live_resize
+      window.clear_live_resize
+      window.closed?.should be_false
+
       window.close_requested = true
       window.close_requested?.should be_true
       window.poll_events.should be_false
