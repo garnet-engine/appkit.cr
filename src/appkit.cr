@@ -14,6 +14,9 @@ lib LibAppKit
   fun close = gmt_window_close(window : Void*)
   fun set_title = gmt_window_set_title(window : Void*, title : UInt8*)
   fun set_close_requested = gmt_window_set_close_requested(window : Void*, value : Int32)
+  fun set_resize_callback = gmt_window_set_resize_callback(window : Void*, cb : Void*, ctx : Void*)
+  fun begin_live_resize_frame = gmt_window_begin_live_resize_frame(window : Void*)
+  fun end_live_resize_frame = gmt_window_end_live_resize_frame(window : Void*)
   fun post_empty_event = gmt_window_post_empty_event
   fun set_cursor = gmt_window_set_cursor(window : Void*, shape : Int32)
   fun modifiers = gmt_window_modifiers(window : Void*) : Int32
@@ -25,6 +28,7 @@ lib LibAppKit
   fun poll = gmt_window_poll(window : Void*) : Int32
   fun size = gmt_window_size(window : Void*, width : Int32*, height : Int32*)
   fun present = gmt_window_present(window : Void*, texture : Void*) : Int32
+  fun present_on_queue = gmt_window_present_on_queue(window : Void*, texture : Void*, queue : Void*) : Int32
   fun wait = gmt_window_wait(window : Void*, seconds : Float64)
   fun next_event = gmt_window_next_event(window : Void*, event : Event*) : Int32
   fun logical_size = gmt_window_logical_size(window : Void*, width : Float64*, height : Float64*)
@@ -32,6 +36,11 @@ lib LibAppKit
   fun focused = gmt_window_focused(window : Void*) : Int32
   fun miniaturized = gmt_window_miniaturized(window : Void*) : Int32
   fun set_visible = gmt_window_set_visible(window : Void*, visible : Int32)
+  fun configure_unified_titlebar = gmt_window_configure_unified_titlebar(window : Void*, titlebar_height : Float64)
+  fun set_appearance = gmt_window_set_appearance(window : Void*, dark : Int32)
+  fun zoom = gmt_window_zoom(window : Void*)
+  fun minimize = gmt_window_minimize(window : Void*)
+  fun begin_drag = gmt_window_begin_drag(window : Void*)
   fun set_size = gmt_window_set_size(window : Void*, width : Int32, height : Int32)
   fun set_min_size = gmt_window_set_min_size(window : Void*, width : Int32, height : Int32)
   fun set_mode = gmt_window_set_mode(window : Void*, mode : Int32)
@@ -134,6 +143,7 @@ module AppKit
   # This is a presentation adapter, not a requirement of the renderer contract.
   class MetalWindow
     @closed = false
+    @live_resize_box : Pointer(Void)? = nil
 
     # Yields a Metal window on the process main thread and closes it on block exit.
     #
@@ -185,6 +195,39 @@ module AppKit
       check
       LibAppKit.set_title(@handle, title)
       title
+    end
+
+    # Merges the macOS titlebar into the window content view (full-size content
+    # view, transparent titlebar, hidden title, traffic lights symmetrically
+    # placed with equal top, bottom, and left padding inside *titlebar_height*).
+    def configure_unified_titlebar(titlebar_height : Float64 = 44.0) : Nil
+      check
+      LibAppKit.configure_unified_titlebar(@handle, titlebar_height)
+    end
+
+    # Sets the native macOS window appearance (`DarkAqua` or `Aqua`).
+    def dark_appearance=(dark : Bool) : Bool
+      check
+      LibAppKit.set_appearance(@handle, dark ? 1 : 0)
+      dark
+    end
+
+    # Performs standard macOS window zoom (maximize / restore).
+    def zoom : Nil
+      check
+      LibAppKit.zoom(@handle)
+    end
+
+    # Minimizes (miniaturizes) the window to the Dock.
+    def minimize : Nil
+      check
+      LibAppKit.minimize(@handle)
+    end
+
+    # Begins an interactive macOS window drag using the current mouse-down event.
+    def begin_drag : Nil
+      check
+      LibAppKit.begin_drag(@handle)
     end
 
     # Applies a cursor shape index (`0=Arrow, 1=Hand, 2=Text, 3=Crosshair,
@@ -355,6 +398,38 @@ module AppKit
       locked
     end
 
+    # Registers a callback invoked synchronously from AppKit's `windowDidResize:`
+    # while `CAMetalLayer#presentsWithTransaction` is active during live resize,
+    # keeping window contents in atomic lockstep with the dragged border.
+    def on_live_resize(&block : -> Nil) : Nil
+      check
+      box = Box.box(block)
+      @live_resize_box = box
+      cb = ->(ctx : Void*) { Box(Proc(Nil)).unbox(ctx).call; nil }
+      LibAppKit.set_resize_callback(@handle, cb.pointer, box)
+    end
+
+    # Clears any callback registered with `#on_live_resize`.
+    def clear_live_resize : Nil
+      return if @closed
+      LibAppKit.set_resize_callback(@handle, Pointer(Void).null, Pointer(Void).null)
+      @live_resize_box = nil
+    end
+
+    # Synchronizes layer dimensions and acquires the main-thread drawable for
+    # an atomic live-resize frame (call after flushing any prior async frame).
+    def begin_live_resize_frame : Nil
+      check
+      LibAppKit.begin_live_resize_frame(@handle)
+    end
+
+    # Atomically presents the scheduled live-resize drawable on the main thread
+    # inside AppKit's active CoreAnimation transaction.
+    def end_live_resize_frame : Nil
+      return if @closed
+      LibAppKit.end_live_resize_frame(@handle)
+    end
+
     # Framebuffer size in backing pixels. Also resizes the drawable.
     def framebuffer_size : Tuple(Int32, Int32)
       check
@@ -363,10 +438,10 @@ module AppKit
     end
 
     # A synchronous GPU-to-GPU presentation pass; no pixel readback.
-    def present(texture : Metal::Texture)
+    def present(texture : Metal::Texture, queue : Void* = Pointer(Void).null)
       check
       raise "Metal texture is closed" if texture.closed?
-      if LibAppKit.present(@handle, texture.handle) == 0
+      if LibAppKit.present_on_queue(@handle, texture.handle, queue) == 0
         raise String.new(LibAppKit.error)
       end
     end
@@ -375,13 +450,12 @@ module AppKit
     # returns false on failure (see `#present_error`). It never raises or
     # allocates, so a render thread may call it inside `GC_do_blocking`.
     #
-    # Only the window's `CAMetalLayer` is touched (`nextDrawable`, encode,
-    # commit and wait), which Core Animation allows off the main thread.
-    # Keep calling `#framebuffer_size` on the main thread so the drawable
-    # follows resizes. The texture must stay alive for the call.
-    def present_from_render_thread(texture : Void*) : Bool
+    # When *queue* (an `id<MTLCommandQueue>` pointer) is provided, the
+    # presentation pass is encoded on that queue so it executes in strict FIFO
+    # GPU order after the command buffer that rendered *texture*.
+    def present_from_render_thread(texture : Void*, queue : Void* = Pointer(Void).null) : Bool
       return false if @closed || texture.null?
-      LibAppKit.present(@handle, texture) != 0
+      LibAppKit.present_on_queue(@handle, texture, queue) != 0
     end
 
     # Returns the message of the last failed `#present_from_render_thread`.
@@ -393,6 +467,7 @@ module AppKit
     def close
       return if @closed
       check
+      clear_live_resize
       LibAppKit.close(@handle)
       @closed = true
     end

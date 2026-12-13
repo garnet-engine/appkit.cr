@@ -8,6 +8,8 @@
 #include <deque>
 #include <string>
 #include <cstdint>
+#include <cmath>
+#include <atomic>
 
 // Optional AppKit presentation adapter. Offscreen rendering does not link it.
 //
@@ -60,15 +62,78 @@ struct Window {
   bool want_lock = false;
   bool locked = false;
   bool cursor_hidden = false;
+  int cursor_shape = 0;
   // Windowed placement to restore after borderless mode.
   int mode = 0;
   NSRect windowed_frame = NSZeroRect;
   NSWindowStyleMask windowed_style = 0;
+  // Live-resize synchronization callback & state.
+  void (*resize_cb)(void *) = nullptr;
+  void *resize_ctx = nullptr;
+  bool vsync_enabled = true;
+  bool unified_titlebar = false;
+  double titlebar_height = 52.0;
+  double titlebar_buttons_right = 88.0;
+  NSEvent *last_mouse_down = nil;
+  std::atomic<bool> in_live_resize{false};
+  bool in_resize_callback = false;
+  id<CAMetalDrawable> live_drawable = nil;
+  std::atomic<bool> live_drawable_ready{false};
 };
 @implementation GarnetWindowDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender { (void)sender; if (self.owner) self.owner->close_requested = true; return NO; }
+- (void)windowWillStartLiveResize:(NSNotification *)notification {
+  (void)notification;
+  Window *w = self.owner;
+  if (!w) return;
+  w->live_drawable = nil;
+  w->live_drawable_ready.store(false, std::memory_order_release);
+  w->in_live_resize.store(true, std::memory_order_release);
+  // Atomic CoreAnimation presentation during live drag-resize:
+  // begin_live_resize_frame acquires the drawable on the main thread, the
+  // render thread encodes + commits + waits until scheduled, and
+  // end_live_resize_frame calls [drawable present] on the main thread inside
+  // AppKit's active CATransaction.
+  w->layer.presentsWithTransaction = YES;
+}
+- (void)windowDidResize:(NSNotification *)notification {
+  (void)notification;
+  Window *w = self.owner;
+  if (!w || w->in_resize_callback || !w->resize_cb) return;
+  NSSize backing = [w->window.contentView convertRectToBacking:w->window.contentView.bounds].size;
+  if (backing.width <= 0 || backing.height <= 0) return;
+  w->in_resize_callback = true;
+  w->resize_cb(w->resize_ctx);
+  w->in_resize_callback = false;
+}
+- (void)windowDidEndLiveResize:(NSNotification *)notification {
+  (void)notification;
+  Window *w = self.owner;
+  if (!w) return;
+  w->in_live_resize.store(false, std::memory_order_release);
+  w->live_drawable = nil;
+  w->live_drawable_ready.store(false, std::memory_order_release);
+  w->layer.presentsWithTransaction = NO;
+  w->layer.displaySyncEnabled = w->vsync_enabled ? YES : NO;
+}
 @end
+static NSCursor *cursor_for_shape(int shape) {
+  switch (shape) {
+  case 1: return [NSCursor pointingHandCursor];
+  case 2: return [NSCursor IBeamCursor];
+  case 3: return [NSCursor crosshairCursor];
+  case 4: return [NSCursor resizeLeftRightCursor];
+  case 5: return [NSCursor resizeUpDownCursor];
+  case 6: return [NSCursor openHandCursor];
+  case 7: return [NSCursor operationNotAllowedCursor];
+  default: return [NSCursor arrowCursor];
+  }
+}
 @implementation GarnetContentView
+- (void)resetCursorRects {
+  if (!self.owner || self.owner->cursor_hidden) return;
+  [self addCursorRect:self.bounds cursor:cursor_for_shape(self.owner->cursor_shape)];
+}
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
   NSPasteboard *pb = [sender draggingPasteboard];
   return [pb canReadObjectForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}]
@@ -175,10 +240,20 @@ static void translate(Window *w, NSEvent *event) {
     break;
   }
   case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
-    if (event.window == w->window) { push(w, MouseDown, event); w->events.back().button = (int32_t)event.buttonNumber; pointer_fields(w, event); }
+    if (event.window == w->window) {
+      if (event.type == NSEventTypeLeftMouseDown) w->last_mouse_down = event;
+      push(w, MouseDown, event);
+      w->events.back().button = (int32_t)event.buttonNumber;
+      pointer_fields(w, event);
+    }
     break;
   case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseUp: case NSEventTypeOtherMouseUp:
-    if (event.window == w->window) { push(w, MouseUp, event); w->events.back().button = (int32_t)event.buttonNumber; pointer_fields(w, event); }
+    if (event.window == w->window) {
+      if (event.type == NSEventTypeLeftMouseUp) w->last_mouse_down = nil;
+      push(w, MouseUp, event);
+      w->events.back().button = (int32_t)event.buttonNumber;
+      pointer_fields(w, event);
+    }
     break;
   case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged:
     if (event.window == w->window) {
@@ -224,9 +299,23 @@ static void translate(Window *w, NSEvent *event) {
   default: break;
   }
 }
-static bool swallow(NSEvent *event) {
-  // Unhandled key events would make AppKit beep; the game receives them instead.
-  return event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp;
+static bool swallow(Window *w, NSEvent *event) {
+  // Unhandled key events would make AppKit beep; the app receives them instead.
+  if (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) return true;
+  // In unified titlebar mode, keep traffic light buttons native in AppKit, but swallow
+  // AppKit's titlebar drag/zoom handling over the custom toolbar area so UI controls
+  // can be clicked/double-clicked freely and empty space explicitly triggers drag/zoom.
+  if (w->unified_titlebar && event.type == NSEventTypeLeftMouseDown && event.window == w->window) {
+    NSView *view = w->window.contentView;
+    if (view) {
+      NSPoint p = [view convertPoint:event.locationInWindow fromView:nil];
+      double top_y = view.isFlipped ? p.y : (view.bounds.size.height - p.y);
+      if (top_y >= 0.0 && top_y <= w->titlebar_height && p.x >= w->titlebar_buttons_right) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 static thread_local char window_error[2048] = {};
 static int fail_window(NSString *message) {
@@ -277,11 +366,14 @@ Window *gmt_window_open_ex(int width,int height,const char *title,int visible,in
   w->layer.framebufferOnly=YES;
   w->layer.opaque=YES;
   w->layer.displaySyncEnabled=YES;
+  w->layer.contentsGravity=kCAGravityTopLeft;
+  w->layer.autoresizingMask=kCALayerWidthSizable|kCALayerHeightSizable;
   CGColorSpaceRef colorSpace=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
   w->layer.colorspace=colorSpace;
   CGColorSpaceRelease(colorSpace);
   w->window.contentView.wantsLayer=YES;
   w->window.contentView.layer=w->layer;
+  w->window.contentView.layerContentsRedrawPolicy=NSViewLayerContentsRedrawDuringViewResize;
   NSSize backing=[w->window.contentView convertRectToBacking:w->window.contentView.bounds].size;
   w->layer.contentsScale=w->window.backingScaleFactor;
   w->layer.drawableSize=backing;
@@ -313,6 +405,37 @@ void gmt_window_set_title(Window *w,const char *title) {
 void gmt_window_set_close_requested(Window *w,int value) {
   w->close_requested = value != 0;
 }
+void gmt_window_set_resize_callback(Window *w, void (*cb)(void *), void *ctx) {
+  w->resize_cb = cb;
+  w->resize_ctx = ctx;
+}
+void gmt_window_begin_live_resize_frame(Window *w) {
+ @autoreleasepool {
+  NSSize s = [w->window.contentView convertRectToBacking:w->window.contentView.bounds].size;
+  CGSize backing = CGSizeMake(llround(s.width), llround(s.height));
+  if (backing.width <= 0 || backing.height <= 0) return;
+  CGFloat scale = w->window.backingScaleFactor;
+  if (w->layer.contentsScale != scale) w->layer.contentsScale = scale;
+  if (w->layer.drawableSize.width != backing.width || w->layer.drawableSize.height != backing.height) {
+    w->layer.drawableSize = backing;
+  }
+  if (w->in_live_resize.load(std::memory_order_acquire)) {
+    w->live_drawable_ready.store(false, std::memory_order_release);
+    w->live_drawable = [w->layer nextDrawable];
+  }
+ }
+}
+void gmt_window_end_live_resize_frame(Window *w) {
+ @autoreleasepool {
+  id<CAMetalDrawable> drawable = w->live_drawable;
+  bool ready = w->live_drawable_ready.load(std::memory_order_acquire);
+  w->live_drawable = nil;
+  w->live_drawable_ready.store(false, std::memory_order_release);
+  if (drawable && ready) {
+    [drawable present];
+  }
+ }
+}
 void gmt_window_post_empty_event() {
  @autoreleasepool {
   NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -323,22 +446,15 @@ void gmt_window_post_empty_event() {
 // 0=Arrow, 1=Hand, 2=Text, 3=Crosshair, 4=ResizeH, 5=ResizeV, 6=Move, 7=Forbidden, 8=Hidden
 void gmt_window_set_cursor(Window *w,int shape) {
  @autoreleasepool {
+  w->cursor_shape = shape;
   if (shape == 8) {
     if (!w->cursor_hidden) { [NSCursor hide]; w->cursor_hidden = true; }
+    [w->window invalidateCursorRectsForView:w->window.contentView];
     return;
   }
   if (w->cursor_hidden) { [NSCursor unhide]; w->cursor_hidden = false; }
-  NSCursor *c = nil;
-  switch (shape) {
-  case 1: c = [NSCursor pointingHandCursor]; break;
-  case 2: c = [NSCursor IBeamCursor]; break;
-  case 3: c = [NSCursor crosshairCursor]; break;
-  case 4: c = [NSCursor resizeLeftRightCursor]; break;
-  case 5: c = [NSCursor resizeUpDownCursor]; break;
-  case 6: c = [NSCursor openHandCursor]; break;
-  case 7: c = [NSCursor operationNotAllowedCursor]; break;
-  default: c = [NSCursor arrowCursor]; break;
-  }
+  NSCursor *c = cursor_for_shape(shape);
+  [w->window invalidateCursorRectsForView:w->window.contentView];
   [c set];
  }
 }
@@ -402,7 +518,12 @@ void gmt_window_set_mode(Window *w,int mode) {
   w->mode=mode;
  }
 }
-void gmt_window_set_vsync(Window *w,int enabled) { w->layer.displaySyncEnabled = enabled ? YES : NO; }
+void gmt_window_set_vsync(Window *w,int enabled) {
+  w->vsync_enabled = enabled != 0;
+  if (!w->in_live_resize.load(std::memory_order_acquire)) {
+    w->layer.displaySyncEnabled = w->vsync_enabled ? YES : NO;
+  }
+}
 void gmt_window_set_pointer_lock(Window *w,int locked) {
  @autoreleasepool { w->want_lock = locked != 0; sync_lock(w); }
 }
@@ -439,7 +560,7 @@ int gmt_window_poll(Window *w) {
   while ((event=[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast]
     inMode:NSDefaultRunLoopMode dequeue:YES])) {
     translate(w, event);
-    if (!swallow(event)) [NSApp sendEvent:event];
+    if (!swallow(w, event)) [NSApp sendEvent:event];
   }
   [NSApp updateWindows];
   sync_focus(w);
@@ -495,7 +616,109 @@ double gmt_window_scale(Window *w) { return w->window.backingScaleFactor; }
 int gmt_window_focused(Window *w) { return w->window.isKeyWindow ? 1 : 0; }
 int gmt_window_miniaturized(Window *w) { return w->window.miniaturized ? 1 : 0; }
 void gmt_window_set_visible(Window *w,int visible) {
- @autoreleasepool { if (visible) [w->window makeKeyAndOrderFront:nil]; else [w->window orderOut:nil]; }
+ @autoreleasepool {
+  if (visible) {
+    [w->window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+  } else {
+    [w->window orderOut:nil];
+  }
+ }
+}
+void gmt_window_configure_unified_titlebar(Window *w, double titlebar_height) {
+ @autoreleasepool {
+  NSWindow *win = w->window;
+  win.styleMask |= NSWindowStyleMaskFullSizeContentView;
+  win.titlebarAppearsTransparent = YES;
+  win.titleVisibility = NSWindowTitleHidden;
+  if (@available(macOS 11.0, *)) {
+    win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    // Attach an empty native NSToolbar so macOS itself centers the traffic-light
+    // window controls with symmetric top/bottom/left inset concentric with the
+    // window corner radius (Unified = 52pt with 19pt inset; UnifiedCompact = 40pt).
+    if (!win.toolbar) {
+      NSToolbar *toolbar = [[NSToolbar alloc] initWithIdentifier:@"GarnetUnifiedToolbar"];
+      win.toolbar = toolbar;
+    }
+    win.toolbarStyle = (titlebar_height >= 48.0)
+      ? NSWindowToolbarStyleUnified
+      : NSWindowToolbarStyleUnifiedCompact;
+  }
+
+  [win layoutIfNeeded];
+  NSView *cv = win.contentView;
+  if (cv) {
+    cv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    if (cv.superview) {
+      cv.frame = cv.superview.bounds;
+    }
+    if (cv.layer) {
+      cv.layer.frame = cv.bounds;
+    }
+    [cv setNeedsLayout:YES];
+    [cv layoutSubtreeIfNeeded];
+    NSSize backing = [cv convertRectToBacking:cv.bounds].size;
+    if (backing.width > 0 && backing.height > 0) {
+      w->layer.contentsScale = win.backingScaleFactor;
+      w->layer.drawableSize = CGSizeMake(llround(backing.width), llround(backing.height));
+    }
+  }
+
+  NSButton *closeBtn = [win standardWindowButton:NSWindowCloseButton];
+  if (closeBtn && closeBtn.superview) {
+    NSView *titlebarView = closeBtn.superview;
+    for (NSView *sub in titlebarView.subviews) {
+      if ([sub isKindOfClass:[NSVisualEffectView class]]) {
+        sub.hidden = YES;
+      }
+    }
+  }
+  NSButton *zoomBtn = [win standardWindowButton:NSWindowZoomButton];
+  if (zoomBtn) {
+    w->titlebar_buttons_right = NSMaxX(zoomBtn.frame) + 8.0;
+  }
+  w->unified_titlebar = true;
+  w->titlebar_height = titlebar_height > 0.0 ? titlebar_height : 52.0;
+ }
+}
+void gmt_window_set_appearance(Window *w, int dark) {
+ @autoreleasepool {
+  NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+  w->window.appearance = [NSAppearance appearanceNamed:name];
+ }
+}
+void gmt_window_zoom(Window *w) {
+ @autoreleasepool {
+  [w->window performZoom:nil];
+ }
+}
+void gmt_window_minimize(Window *w) {
+ @autoreleasepool {
+  [w->window miniaturize:nil];
+ }
+}
+void gmt_window_begin_drag(Window *w) {
+ @autoreleasepool {
+  NSEvent *ev = w->last_mouse_down ?: [NSApp currentEvent];
+  if (ev && ev.window == w->window) {
+    w->last_mouse_down = nil;
+    [w->window performWindowDragWithEvent:ev];
+    // AppKit's modal drag loop consumes the terminating mouseUp; synthesize a
+    // release so Garnet's input router never gets stuck with Left held.
+    gmt_event up = {};
+    up.kind = MouseUp;
+    up.button = 0;
+    up.modifiers = modifier_bits([NSEvent modifierFlags]);
+    NSView *view = w->window.contentView;
+    if (view) {
+      NSPoint p = [view convertPoint:w->window.mouseLocationOutsideOfEventStream fromView:nil];
+      up.x = p.x;
+      up.y = view.isFlipped ? p.y : (view.bounds.size.height - p.y);
+    }
+    up.in_range = 1;
+    w->events.push_back(up);
+  }
+ }
 }
 // Returns a malloc'd UTF-8 copy of the pasteboard text, or null.
 char *gmt_clipboard_text() {
@@ -514,45 +737,81 @@ void gmt_free(void *pointer) { free(pointer); }
 void gmt_window_size(Window *w,int *width,int *height) {
  @autoreleasepool {
   NSSize s=[w->window.contentView convertRectToBacking:w->window.contentView.bounds].size;
-  *width=(int)s.width; *height=(int)s.height;
-  w->layer.contentsScale=w->window.backingScaleFactor;
-  w->layer.drawableSize=s;
+  int iw = (int)llround(s.width);
+  int ih = (int)llround(s.height);
+  *width=iw; *height=ih;
+  if (!w->in_live_resize.load(std::memory_order_acquire)) {
+    CGFloat scale=w->window.backingScaleFactor;
+    if (w->layer.contentsScale != scale) w->layer.contentsScale=scale;
+    if (w->layer.drawableSize.width != iw || w->layer.drawableSize.height != ih) {
+      w->layer.drawableSize=CGSizeMake(iw, ih);
+    }
+  }
  }
 }
-int gmt_window_present(Window *w,void *texture) {
+int gmt_window_present_on_queue(Window *w,void *texture,void *queue_ptr) {
  @autoreleasepool {
   id<MTLTexture> t=(__bridge id<MTLTexture>)texture;
-  if (!w->queue) {
+  if (!w->pipeline) {
     w->layer.device=t.device;
-    w->queue=[t.device newCommandQueue];
     NSError *error=nil;
     id<MTLLibrary> library=[t.device newLibraryWithSource:[NSString stringWithUTF8String:present_shader] options:nil error:&error];
-    if (!library) { w->queue=nil; return fail_window(error.localizedDescription); }
+    if (!library) return fail_window(error.localizedDescription);
     MTLRenderPipelineDescriptor *p=[MTLRenderPipelineDescriptor new];
     p.vertexFunction=[library newFunctionWithName:@"present_vertex"];
     p.fragmentFunction=[library newFunctionWithName:@"present_fragment"];
     p.colorAttachments[0].pixelFormat=w->layer.pixelFormat;
     w->pipeline=[t.device newRenderPipelineStateWithDescriptor:p error:&error];
-    if (!w->pipeline || !w->queue) { w->queue=nil; return fail_window(error.localizedDescription); }
+    if (!w->pipeline) return fail_window(error.localizedDescription);
   }
   if (t.device != w->layer.device) return fail_window(@"Window texture belongs to another Metal device");
-  id<CAMetalDrawable> drawable=[w->layer nextDrawable];
-  if (!drawable) return 1; // occluded or temporarily unavailable surface
+  id<MTLCommandQueue> queue = nil;
+  if (queue_ptr) {
+    queue = (__bridge id<MTLCommandQueue>)queue_ptr;
+  } else {
+    if (!w->queue) w->queue = [t.device newCommandQueue];
+    queue = w->queue;
+  }
+  if (!queue) return fail_window(@"Window command queue allocation failed");
+  bool live = w->in_live_resize.load(std::memory_order_acquire);
+  id<CAMetalDrawable> drawable = nil;
+  if (live) {
+    drawable = w->live_drawable;
+    // Drop any stale pre-resize frame that was already in flight when live resize began.
+    if (!drawable) return 1;
+  } else {
+    drawable = [w->layer nextDrawable];
+    if (!drawable) return 1; // occluded or temporarily unavailable surface
+  }
   MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
   pass.colorAttachments[0].texture=drawable.texture;
   pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
   pass.colorAttachments[0].storeAction=MTLStoreActionStore;
-  id<MTLCommandBuffer> command=[w->queue commandBuffer];
+  id<MTLCommandBuffer> command=[queue commandBuffer];
   id<MTLRenderCommandEncoder> encoder=[command renderCommandEncoderWithDescriptor:pass];
   if (!encoder) return fail_window(@"Window encoder allocation failed");
   [encoder setRenderPipelineState:w->pipeline];
   [encoder setFragmentTexture:t atIndex:0];
   [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
   [encoder endEncoding];
-  [command presentDrawable:drawable];
-  [command commit]; [command waitUntilCompleted];
+  if (live) {
+    // Schedule the blit on the renderer's own queue (strict FIFO order after
+    // the 2D render pass) and wait until completed so transient frame targets
+    // cannot be overwritten before the blit reads them, then let the main
+    // thread call [drawable present] atomically inside AppKit's CATransaction.
+    [command commit];
+    [command waitUntilCompleted];
+    w->live_drawable_ready.store(true, std::memory_order_release);
+  } else {
+    [command presentDrawable:drawable];
+    [command commit];
+    [command waitUntilCompleted];
+  }
   if (command.status==MTLCommandBufferStatusError) return fail_window(command.error.localizedDescription);
   return 1;
  }
+}
+int gmt_window_present(Window *w,void *texture) {
+  return gmt_window_present_on_queue(w, texture, nullptr);
 }
 }
