@@ -13,6 +13,13 @@ position in points (top-left origin), scroll deltas in lines, typed
 characters, focus changes and pointer exit. Key events are consumed so
 AppKit doesn't beep.
 
+Set `window.text_input_rect = {x, y, width, height}` in top-left window
+points while editing. Move it with the caret and set it to `nil` on blur.
+A Text event with `preedit` replaces the visible composition. An empty
+preview clears it. Only `character` commits text. The input method owns
+navigation and confirmation keys while marked text is active. AppKit sees
+the marked range in UTF-16 units and has no access to surrounding text.
+
 Mouse events also carry the pointing device: `pointer_type` (`Mouse`, `Pen`
 or `Eraser`), `pressure` (0 to 1), pen `tilt_x`/`tilt_y` in degrees (-90 to
 90, positive right and toward the user, as in W3C Pointer Events; NSEvent's

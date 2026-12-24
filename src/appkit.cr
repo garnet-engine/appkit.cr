@@ -30,6 +30,8 @@ lib LibAppKit
   fun present = gmt_window_present(window : Void*, texture : Void*) : Int32
   fun present_on_queue = gmt_window_present_on_queue(window : Void*, texture : Void*, queue : Void*) : Int32
   fun wait = gmt_window_wait(window : Void*, seconds : Float64)
+  fun text_rect = gmt_window_text_rect(window : Void*, active : Int32, x : Int32, y : Int32, width : Int32, height : Int32)
+  fun take_preedit = gmt_window_take_preedit(window : Void*) : UInt8*
   fun next_event = gmt_window_next_event(window : Void*, event : Event*) : Int32
   fun logical_size = gmt_window_logical_size(window : Void*, width : Float64*, height : Float64*)
   fun scale = gmt_window_scale(window : Void*) : Float64
@@ -103,7 +105,7 @@ module AppKit
   record Event, kind : Kind, key_code : Int32 = 0, modifiers : Modifiers = Modifiers::None,
     button : Int32 = 0, x : Float64 = 0.0, y : Float64 = 0.0, dx : Float64 = 0.0, dy : Float64 = 0.0,
     character : Char? = nil, pointer_type : PointerType = PointerType::Mouse, pressure : Float32 = 0_f32,
-    tilt_x : Float32 = 0_f32, tilt_y : Float32 = 0_f32, in_range : Bool = true do
+    tilt_x : Float32 = 0_f32, tilt_y : Float32 = 0_f32, in_range : Bool = true, preedit : String? = nil do
     # What happened. Values match the native bridge.
     enum Kind
       KeyDown   = 1
@@ -114,7 +116,7 @@ module AppKit
       MouseMove
       # Scroll by `dx`/`dy` lines; positive `dy` scrolls up.
       Scroll
-      # Typed `character`.
+      # Committed `character` or a `preedit` preview (empty clears it).
       Text
       FocusIn
       FocusOut
@@ -292,6 +294,27 @@ module AppKit
       @closed
     end
 
+    # Enable native composition at a top-left caret in window points.
+    # Passing nil discards the preview and restores raw key translation.
+    def text_input_rect=(rect : Tuple(Int32, Int32, Int32, Int32)?) : Nil
+      check
+      if rect
+        LibAppKit.text_rect(@handle, 1, rect[0], rect[1], rect[2], rect[3])
+      else
+        LibAppKit.text_rect(@handle, 0, 0, 0, 0, 0)
+      end
+    end
+
+    private def take_preedit : String
+      pointer = LibAppKit.take_preedit(@handle)
+      return "" if pointer.null?
+      begin
+        String.new(pointer)
+      ensure
+        LibAppKit.free(pointer.as(Void*))
+      end
+    end
+
     # Yields the input events collected by the last `#poll_events`, oldest first.
     def each_event(& : Event ->) : Nil
       check
@@ -299,8 +322,9 @@ module AppKit
         kind = Event::Kind.from_value?(raw.kind) || next
         character = raw.codepoint.zero? ? nil : raw.codepoint.unsafe_chr
         pointer = PointerType.from_value?(raw.pointer_type) || PointerType::Mouse
+        preedit = kind.text? && character.nil? ? take_preedit : nil
         yield Event.new(kind, raw.code, Modifiers.new(raw.modifiers), raw.button, raw.x, raw.y, raw.dx, raw.dy, character,
-          pointer, raw.pressure, raw.tilt_x, raw.tilt_y, raw.in_range != 0)
+          pointer, raw.pressure, raw.tilt_x, raw.tilt_y, raw.in_range != 0, preedit)
       end
     end
 

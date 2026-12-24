@@ -6,6 +6,7 @@
 #include <new>
 #include <memory>
 #include <deque>
+#include <bitset>
 #include <string>
 #include <cstdint>
 #include <cmath>
@@ -41,7 +42,12 @@ struct Window;
 @interface GarnetWindowDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic) Window *owner;
 @end
-@interface GarnetContentView : NSView <NSDraggingDestination>
+@interface GarnetContentView : NSView <NSDraggingDestination, NSTextInputClient>
+@property(nonatomic) BOOL textActive;
+@property(nonatomic) NSRect caret;
+@property(nonatomic, copy) NSString *mark;
+@property(nonatomic) NSRange markSelection;
+- (void)cancelMark;
 @property(nonatomic) Window *owner;
 @end
 struct Window {
@@ -52,6 +58,8 @@ struct Window {
   GarnetWindowDelegate *delegate;
   std::deque<gmt_event> events;
   std::deque<DropBatch> drops;
+  std::deque<std::string> preedits;
+  std::bitset<65536> composingKeys;
   bool close_requested = false;
   bool focused = false;
   bool inside = false;
@@ -129,7 +137,86 @@ static NSCursor *cursor_for_shape(int shape) {
   default: return [NSCursor arrowCursor];
   }
 }
+static void push_text(Window *w, NSString *text) {
+  for (NSUInteger i = 0; i < text.length; i++) {
+    unichar c = [text characterAtIndex:i];
+    uint32_t codepoint = c;
+    if (CFStringIsSurrogateHighCharacter(c)) {
+      if (i+1 >= text.length || !CFStringIsSurrogateLowCharacter([text characterAtIndex:i+1])) continue;
+      codepoint = CFStringGetLongCharacterForSurrogatePair(c, [text characterAtIndex:++i]);
+    } else if (CFStringIsSurrogateLowCharacter(c)) continue;
+    if (codepoint < 32 || codepoint == 127 || (codepoint >= 0xF700 && codepoint <= 0xF8FF)) continue;
+    gmt_event item = {};
+    item.kind = Text;
+    item.codepoint = codepoint;
+    w->events.push_back(item);
+  }
+}
 @implementation GarnetContentView
+// The engine owns the document and selection. AppKit sees a local UTF-16
+// composition buffer at the caret, never the surrounding document.
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)hasMarkedText { return self.mark.length > 0; }
+- (NSRange)markedRange {
+  return self.hasMarkedText ? NSMakeRange(0, self.mark.length) : NSMakeRange(NSNotFound, 0);
+}
+- (NSRange)selectedRange { return self.markSelection; }
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actual {
+  if (range.location >= self.mark.length) return nil;
+  range.length = MIN(range.length, self.mark.length - range.location);
+  if (actual) *actual = range;
+  return [[NSAttributedString alloc] initWithString:[self.mark substringWithRange:range]];
+}
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+  (void)point;
+  return self.markSelection.location;
+}
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actual {
+  if (actual) *actual = range;
+  NSRect rect = self.caret;
+  if (!self.isFlipped) rect.origin.y = NSHeight(self.bounds) - NSMaxY(rect);
+  return [self.window convertRectToScreen:[self convertRect:rect toView:nil]];
+}
+- (void)updateMark:(NSString *)text selection:(NSRange)selection {
+  if (!self.owner || (!text.length && !self.hasMarkedText)) return;
+  self.mark = text;
+  selection.location = MIN(selection.location, text.length);
+  selection.length = MIN(selection.length, text.length - selection.location);
+  self.markSelection = selection;
+  self.owner->preedits.emplace_back(text.UTF8String);
+  gmt_event item = {};
+  item.kind = Text;
+  self.owner->events.push_back(item);
+}
+- (void)cancelMark {
+  [self updateMark:@"" selection:NSMakeRange(0, 0)];
+}
+- (void)setMarkedText:(id)value selectedRange:(NSRange)selected replacementRange:(NSRange)range {
+  if (!self.textActive || !self.owner) return;
+  NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+  if (self.hasMarkedText && range.location <= self.mark.length && range.length <= self.mark.length - range.location) {
+    text = [self.mark stringByReplacingCharactersInRange:range withString:text];
+    if (selected.location != NSNotFound) selected.location += range.location;
+  }
+  [self updateMark:text selection:selected];
+}
+- (void)insertText:(id)value replacementRange:(NSRange)range {
+  if (!self.textActive || !self.owner) return;
+  NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+  if (self.hasMarkedText && range.location <= self.mark.length && range.length <= self.mark.length - range.location)
+    text = [self.mark stringByReplacingCharactersInRange:range withString:text];
+  [self cancelMark];
+  push_text(self.owner, text);
+}
+- (void)unmarkText {
+  if (self.hasMarkedText) [self insertText:self.mark replacementRange:NSMakeRange(NSNotFound, 0)];
+}
+- (void)doCommandBySelector:(SEL)command {
+  // Garnet dispatches editing commands from the physical key events.
+  if (command == @selector(cancelOperation:)) [self cancelMark];
+}
+
 - (void)resetCursorRects {
   if (!self.owner || self.owner->cursor_hidden) return;
   [self addCursorRect:self.bounds cursor:cursor_for_shape(self.owner->cursor_shape)];
@@ -206,26 +293,23 @@ static void pointer_fields(Window *w, NSEvent *event) {
 static void translate(Window *w, NSEvent *event) {
   switch (event.type) {
   case NSEventTypeKeyDown: {
-    push(w, event.ARepeat ? KeyRepeat : KeyDown, event, event.keyCode);
-    if (!(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
-      NSString *text = event.characters;
-      for (NSUInteger i = 0; i < text.length; i++) {
-        unichar c = [text characterAtIndex:i];
-        uint32_t codepoint = c;
-        if (CFStringIsSurrogateHighCharacter(c) && i + 1 < text.length) {
-          codepoint = CFStringGetLongCharacterForSurrogatePair(c, [text characterAtIndex:i + 1]);
-          i++;
-        }
-        if (codepoint < 32 || codepoint == 127 || (codepoint >= 0xF700 && codepoint <= 0xF8FF)) continue;
-        gmt_event item = {};
-        item.kind = Text;
-        item.codepoint = codepoint;
-        w->events.push_back(item);
-      }
+    GarnetContentView *view = (GarnetContentView *)w->window.contentView;
+    bool shortcut = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
+    // A Return, Escape or arrow owned by the IME must not also submit,
+    // dismiss or move the field. Pair releases with forwarded presses only.
+    if (!event.ARepeat) w->composingKeys[event.keyCode] = view.textActive && view.hasMarkedText && !shortcut;
+    if (!w->composingKeys[event.keyCode])
+      push(w, event.ARepeat ? KeyRepeat : KeyDown, event, event.keyCode);
+    if (!shortcut) {
+      if (view.textActive) [view interpretKeyEvents:@[event]];
+      else push_text(w, event.characters);
     }
     break;
   }
-  case NSEventTypeKeyUp: push(w, KeyUp, event, event.keyCode); break;
+  case NSEventTypeKeyUp:
+    if (!w->composingKeys[event.keyCode]) push(w, KeyUp, event, event.keyCode);
+    w->composingKeys.reset(event.keyCode);
+    break;
   case NSEventTypeFlagsChanged: {
     NSEventModifierFlags mask = 0;
     switch (event.keyCode) {
@@ -361,6 +445,7 @@ Window *gmt_window_open_ex(int width,int height,const char *title,int visible,in
   contentView.owner=w.get();
   [contentView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
   w->window.contentView=contentView;
+  [w->window makeFirstResponder:contentView];
   w->layer=[CAMetalLayer layer];
   w->layer.pixelFormat=MTLPixelFormatBGRA8Unorm_sRGB;
   w->layer.framebufferOnly=YES;
@@ -548,6 +633,12 @@ static void sync_focus(Window *w) {
   bool focused = w->window.isKeyWindow;
   if (focused != w->focused) {
     w->focused = focused;
+    if (!focused) {
+      GarnetContentView *view = (GarnetContentView *)w->window.contentView;
+      [view cancelMark];
+      if (view.textActive) [view.inputContext discardMarkedText];
+      w->composingKeys.reset();
+    }
     gmt_event item = {};
     item.kind = focused ? FocusIn : FocusOut;
     w->events.push_back(item);
@@ -599,6 +690,26 @@ void gmt_window_feed(Window *w,void *event) {
   pointer_fields(w, e);
   w->events.insert(w->events.end(), tail.begin(), tail.end());
  }
+}
+void gmt_window_text_rect(Window *w, int active, int x, int y, int width, int height) {
+ @autoreleasepool {
+  GarnetContentView *view = (GarnetContentView *)w->window.contentView;
+  view.textActive = active != 0;
+  view.caret = NSMakeRect(x, y, width, height);
+  if (active) {
+    [view.inputContext invalidateCharacterCoordinates];
+  } else {
+    [view cancelMark];
+    [view.inputContext discardMarkedText];
+  }
+ }
+}
+// Text events with no scalar carry one preedit snapshot in FIFO order.
+char *gmt_window_take_preedit(Window *w) {
+  if (w->preedits.empty()) return nullptr;
+  char *text = strdup(w->preedits.front().c_str());
+  w->preedits.pop_front();
+  return text;
 }
 int gmt_window_next_event(Window *w,gmt_event *out) {
   if (w->events.empty()) return 0;
